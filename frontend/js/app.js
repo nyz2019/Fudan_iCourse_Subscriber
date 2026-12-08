@@ -171,7 +171,7 @@ async function _fetchAndDecryptIndex(owner, repo, indexSha, password, token) {
 async function _loadFromShardManifest(manifest, owner, repo, password, token, progress) {
   // 0) Check if the full merged DB is already cached for this commit SHA.
   //    If the data branch hasn't moved, we can skip ALL shard loading.
-  var mergedKey = "merged:" + manifest.commitSha;
+  var mergedKey = "merged:v2:" + manifest.commitSha;
   var cachedMerged = await _idbGet(mergedKey);
   if (cachedMerged) {
     await ICS.db.initDB(cachedMerged);
@@ -251,6 +251,7 @@ document.addEventListener("alpine:init", () => {
     currentCourse: null, currentLecture: null,
     currentPptPages: [],
     detailView: "summary",
+    summaryVersion: "gemini",
     searchQuery: "", searchResults: [],
     searchCourseFilterQuery: "", searchSelectedCourseIds: [],
     searchCourseOpen: false,
@@ -261,6 +262,7 @@ document.addEventListener("alpine:init", () => {
     setupError: "", setupTesting: false,
     settingsForm: {}, showSecrets: {},
     exportDialogOpen: false, exportSelection: {}, exportingPdf: false,
+    exportSummarySource: "auto",
     deleteDialogOpen: false, deleteSelection: {}, deletingCourses: false,
     repoOwner: "", repoName: "", dataBranch: "data",
     _history: [],
@@ -373,6 +375,7 @@ document.addEventListener("alpine:init", () => {
             this.lectures = ICS.db.getLectures(cid);
           }
         }
+        this.summaryVersion = this.hasGeminiSummary(this.currentLecture) ? "gemini" : "deepseek";
         this.detailView = "summary";
       }
       this.view = view;
@@ -464,8 +467,65 @@ document.addEventListener("alpine:init", () => {
     },
     formatPptTimestamp(sec) { return _formatTimestamp(sec); },
 
+    /* Dual summary helpers (prefer Gemini, fallback DeepSeek). */
+    hasGeminiSummary(lec) {
+      return !!(lec && lec.gemini_summary && String(lec.gemini_summary).trim());
+    },
+    hasDeepseekSummary(lec) {
+      return !!(lec && lec.summary && String(lec.summary).trim());
+    },
+    preferredSummary(lec) {
+      if (!lec) return "";
+      if (this.hasGeminiSummary(lec)) return lec.gemini_summary;
+      return lec.summary || "";
+    },
+    selectSummaryVersion(ver) {
+      if (!this.currentLecture) return;
+      if (ver === "gemini" && !this.hasGeminiSummary(this.currentLecture)) return;
+      if (ver === "deepseek" && !this.hasDeepseekSummary(this.currentLecture)) return;
+      this.summaryVersion = ver;
+    },
+    activeSummaryText() {
+      var lec = this.currentLecture;
+      if (!lec) return "";
+      if (this.summaryVersion === "gemini" && this.hasGeminiSummary(lec)) {
+        return lec.gemini_summary;
+      }
+      if (this.summaryVersion === "deepseek" && this.hasDeepseekSummary(lec)) {
+        return lec.summary;
+      }
+      return this.preferredSummary(lec);
+    },
+    activeSummaryModel() {
+      var lec = this.currentLecture;
+      if (!lec) return "";
+      if (this.summaryVersion === "gemini" && this.hasGeminiSummary(lec)) {
+        return lec.gemini_summary_model || "gemini/hydrogen";
+      }
+      if (this.summaryVersion === "deepseek" && this.hasDeepseekSummary(lec)) {
+        return lec.summary_model || "deepseek";
+      }
+      if (this.hasGeminiSummary(lec)) return lec.gemini_summary_model || "gemini/hydrogen";
+      return lec.summary_model || "";
+    },
+    activeSummaryAt() {
+      var lec = this.currentLecture;
+      if (!lec) return "";
+      if (this.summaryVersion === "gemini" && this.hasGeminiSummary(lec)) {
+        return lec.gemini_summary_at || "";
+      }
+      return lec.processed_at || "";
+    },
+    getExportSummary(lec, source) {
+      if (!lec) return "";
+      var src = source || this.exportSummarySource || "auto";
+      if (src === "gemini") return this.hasGeminiSummary(lec) ? lec.gemini_summary : "";
+      if (src === "deepseek") return this.hasDeepseekSummary(lec) ? lec.summary : "";
+      return this.preferredSummary(lec);
+    },
+
     getExportableLectures() {
-      return (this.lectures || []).filter((lec) => lec.summary && lec.summary.trim());
+      return (this.lectures || []).filter((lec) => !!this.preferredSummary(lec).trim());
     },
     openExportDialog() {
       const list = this.getExportableLectures();
@@ -515,7 +575,7 @@ document.addEventListener("alpine:init", () => {
         const subIds = selected.map((lec) => String(lec.sub_id)).join(",");
         await ICS.github.triggerExportWorkflow(
           this.repoOwner, this.repoName, "main", creds.token,
-          this.currentCourse.course_id, "PDF", subIds
+          this.currentCourse.course_id, "PDF", subIds, this.exportSummarySource
         );
         this.exportDialogOpen = false;
         this._toast(
@@ -530,7 +590,7 @@ document.addEventListener("alpine:init", () => {
     },
 
     async exportSelectedToClipboard() {
-      // Client-side markdown export: concatenate transcript + summary
+      // Client-side markdown export: concatenate summary
       // for selected lectures and copy to clipboard.  No server needed.
       var selected = this.getExportableLectures().filter(
         function (lec) { return this.exportSelection[lec.sub_id]; }, this
@@ -543,23 +603,29 @@ document.addEventListener("alpine:init", () => {
         "# " + (this.currentCourse?.title || "课程摘要"),
         "",
       ];
+      var exportedCount = 0;
       for (var i = 0; i < selected.length; i++) {
         var lec = selected[i];
+        var summaryText = this.getExportSummary(lec, this.exportSummarySource);
+        if (!summaryText || !String(summaryText).trim()) continue;
+        exportedCount++;
         lines.push("## " + (lec.sub_title || "Untitled") + "（" + (lec.date || "") + "）");
         lines.push("");
-        if (lec.summary) {
-          lines.push("### 摘要");
-          lines.push("");
-          lines.push(lec.summary);
-          lines.push("");
-        }
+        lines.push("### 摘要");
+        lines.push("");
+        lines.push(summaryText);
+        lines.push("");
         lines.push("---");
         lines.push("");
+      }
+      if (!exportedCount) {
+        this._toast("所选课次暂无该版本的摘要", "error");
+        return;
       }
       try {
         await navigator.clipboard.writeText(lines.join("\n"));
         this._toast(
-          "已复制 " + selected.length + " 节课的 Markdown 到剪贴板",
+          "已复制 " + exportedCount + " 节课的 Markdown 到剪贴板",
           "success"
         );
       } catch (e) {

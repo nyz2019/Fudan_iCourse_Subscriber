@@ -43,6 +43,10 @@ def dump_one(db: sqlite3.Connection, sub_id: str, out_dir: str) -> str:
 
     transcript = lec["transcript"] or ""
     summary = lec["summary"] or ""
+    keys = lec.keys()
+    gemini_summary = (lec["gemini_summary"] if "gemini_summary" in keys else None) or ""
+    gemini_model = (lec["gemini_summary_model"] if "gemini_summary_model" in keys else None) or ""
+    gemini_at = (lec["gemini_summary_at"] if "gemini_summary_at" in keys else None) or ""
 
     done_pages = [p for p in ppts if p["ocr_status"] == "done"]
     other_pages = [p for p in ppts if p["ocr_status"] != "done"]
@@ -57,15 +61,24 @@ def dump_one(db: sqlite3.Connection, sub_id: str, out_dir: str) -> str:
         f.write(f"- **course_id**: {lec['course_id']}  \n")
         f.write(f"- **date**: {lec['date']}  \n")
         f.write(f"- **teacher**: {lec['teacher']}  \n")
-        f.write(f"- **model**: {lec['summary_model']}  \n")
+        f.write(f"- **model (legacy/deepseek)**: {lec['summary_model']}  \n")
+        f.write(f"- **model (gemini)**: {gemini_model or '_(none)_'}  \n")
+        if gemini_at:
+            f.write(f"- **gemini_summary_at**: {gemini_at}  \n")
         f.write(f"- **processed_at**: {lec['processed_at']}  \n")
         f.write(f"- **transcript chars**: {len(transcript)}  \n")
-        f.write(f"- **summary chars**: {len(summary)}  \n")
+        f.write(f"- **gemini summary chars**: {len(gemini_summary)}  \n")
+        f.write(f"- **deepseek summary chars**: {len(summary)}  \n")
         f.write(f"- **PPT pages**: " + ", ".join(
             f"{k}={v}" for k, v in sorted(status_counts.items())
         ) + "\n\n")
 
-        f.write("---\n\n## Summary\n\n")
+        if gemini_summary:
+            f.write("---\n\n## Gemini Summary\n\n")
+            f.write(gemini_summary)
+            f.write("\n\n")
+
+        f.write("---\n\n## DeepSeek / Legacy Summary\n\n")
         f.write(summary or "_(empty)_")
         f.write("\n\n---\n\n## Transcript (full)\n\n```\n")
         f.write(transcript or "(empty)")
@@ -78,8 +91,8 @@ def dump_one(db: sqlite3.Connection, sub_id: str, out_dir: str) -> str:
             for p in other_pages:
                 f.write(f"- page {p['page_num']}: `{p['ocr_status']}`\n")
 
-    print(f"  → {path}  ({len(summary)}+{len(transcript)} chars, "
-          f"{len(done_pages)} OCR'd pages)")
+    print(f"  → {path}  (gem={len(gemini_summary)}, ds={len(summary)}, "
+          f"tr={len(transcript)}, {len(done_pages)} OCR'd pages)")
     return path
 
 
@@ -96,9 +109,15 @@ def main():
     db.row_factory = sqlite3.Row
 
     if not sub_ids:
+        cols = {r[1] for r in db.execute("PRAGMA table_info(lectures)")}
+        cond = (
+            "(gemini_summary IS NOT NULL OR summary IS NOT NULL)"
+            if "gemini_summary" in cols
+            else "summary IS NOT NULL"
+        )
         sub_ids = [
             r["sub_id"] for r in db.execute(
-                "SELECT sub_id FROM lectures WHERE summary IS NOT NULL "
+                f"SELECT sub_id FROM lectures WHERE {cond} "
                 "ORDER BY processed_at DESC LIMIT 10"
             )
         ]

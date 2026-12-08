@@ -521,56 +521,35 @@ def load_index(index_path: str, password: str) -> dict:
     return json.loads(plaintext)
 
 
-def _migrate_shard_schema(target: sqlite3.Connection) -> None:
-    """Ensure every attached shard has the same columns as ``main``.
+def _copy_shard_table(target: sqlite3.Connection, table: str) -> None:
+    """Copy rows from ``shard.<table>`` into ``main.<table>`` by column name.
 
-    Older shards (created by previous code versions) may lack migration
-    columns (from previous schema versions), which causes ``INSERT ... SELECT *``
-    to fail with a column-count mismatch.  Adding the missing column
-    to the shard before the INSERT makes the ``*`` lists match.
+    Using the intersection of ``main`` and ``shard`` column names handles:
+      - Older shards missing recently-added migration columns.
+      - Shards carrying legacy columns no longer in ``SCHEMA_SQL``.
+      - Shards missing newer tables such as ``meta`` or ``all_courses``.
+      - Tables whose physical column order differs between shard and main.
     """
-    meta_exists = target.execute(
-        "SELECT 1 FROM shard.sqlite_master "
-        "WHERE type='table' AND name='meta'"
+    exists = target.execute(
+        "SELECT 1 FROM shard.sqlite_master WHERE type='table' AND name=?",
+        (table,),
     ).fetchone()
-    if not meta_exists:
-        target.execute(
-            "CREATE TABLE IF NOT EXISTS shard.meta "
-            "(key TEXT PRIMARY KEY, value TEXT)"
-        )
-
-    for table in ("lectures", "ppt_pages", "courses", "all_courses", "meta"):
-        main_cols = {
-            row[1] for row in target.execute(
-                f"PRAGMA table_info('{table}')"
-            ).fetchall()
-        }
-        shard_cols = {
-            row[1] for row in target.execute(
-                f"PRAGMA shard.table_info('{table}')"
-            ).fetchall()
-        }
-        from src.data.schema import (
-            LECTURES_MIGRATION_COLUMNS,
-            PPT_PAGES_MIGRATION_COLUMNS,
-        )
-        if table == "lectures":
-            migrate = LECTURES_MIGRATION_COLUMNS
-        elif table == "ppt_pages":
-            migrate = PPT_PAGES_MIGRATION_COLUMNS
-        else:
-            migrate = []
-        # Add columns that main has but shard is missing.
-        for col, typedef in migrate:
-            if col in main_cols and col not in shard_cols:
-                target.execute(
-                    f"ALTER TABLE shard.{table} ADD COLUMN {col} {typedef}"
-                )
-        # Drop columns that shard has but main no longer has (schema
-        # evolution — e.g. ``summary_format_version``, ``old_summary``).
-        extra_cols = shard_cols - main_cols
-        for col in extra_cols:
-            target.execute(f"ALTER TABLE shard.{table} DROP COLUMN {col}")
+    if not exists:
+        return
+    main_cols = [
+        row[1] for row in target.execute(f"PRAGMA table_info('{table}')").fetchall()
+    ]
+    shard_cols = {
+        row[1] for row in target.execute(f"PRAGMA shard.table_info('{table}')").fetchall()
+    }
+    cols = [c for c in main_cols if c in shard_cols]
+    if not cols:
+        return
+    col_str = ", ".join(cols)
+    target.execute(
+        f"INSERT OR IGNORE INTO main.{table} ({col_str}) "
+        f"SELECT {col_str} FROM shard.{table}"
+    )
 
 
 def reassemble_database(
@@ -607,31 +586,14 @@ def reassemble_database(
             try:
                 target.execute("ATTACH DATABASE ? AS shard", (tmp_path,))
                 try:
-                    _migrate_shard_schema(target)
-                    target.execute(
-                        "INSERT OR IGNORE INTO main.courses "
-                        "SELECT * FROM shard.courses"
-                    )
-                    target.execute(
-                        "INSERT OR IGNORE INTO main.lectures "
-                        "SELECT * FROM shard.lectures"
-                    )
-                    target.execute(
-                        "INSERT OR IGNORE INTO main.ppt_pages "
-                        "SELECT * FROM shard.ppt_pages"
-                    )
-                    # all_courses and meta are only ever populated in
-                    # the meta shard, but INSERT OR IGNORE makes this
-                    # safe even if a course-data shard happened to
-                    # carry rows for them (legacy shards do).
-                    target.execute(
-                        "INSERT OR IGNORE INTO main.all_courses "
-                        "SELECT * FROM shard.all_courses"
-                    )
-                    target.execute(
-                        "INSERT OR IGNORE INTO main.meta "
-                        "SELECT * FROM shard.meta"
-                    )
+                    for table in (
+                        "courses",
+                        "lectures",
+                        "ppt_pages",
+                        "all_courses",
+                        "meta",
+                    ):
+                        _copy_shard_table(target, table)
                     target.commit()
                 finally:
                     target.execute("DETACH DATABASE shard")

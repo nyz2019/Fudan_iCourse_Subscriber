@@ -26,7 +26,12 @@ CREATE TABLE IF NOT EXISTS lectures (
     transcript TEXT, summary TEXT,
     processed_at TEXT, emailed_at TEXT,
     error_msg TEXT, error_count INTEGER DEFAULT 0,
-    error_stage TEXT, summary_model TEXT
+    error_stage TEXT, summary_model TEXT,
+    gemini_summary TEXT,
+    gemini_summary_model TEXT,
+    gemini_summary_at TEXT,
+    transcribed_at TEXT,
+    prompt_cache TEXT
 );
 CREATE TABLE IF NOT EXISTS ppt_pages (
     sub_id TEXT NOT NULL,

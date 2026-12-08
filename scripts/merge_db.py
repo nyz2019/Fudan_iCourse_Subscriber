@@ -8,6 +8,7 @@ For each lecture row, fields only progress forward (null -> non-null).
 import os
 import sqlite3
 import sys
+from datetime import datetime, timezone
 
 sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 
@@ -16,6 +17,38 @@ from src.data.schema import (
     PPT_PAGES_MIGRATION_COLUMNS,
     SCHEMA_SQL,
 )
+
+
+def _parse_iso_ts(val: str | None) -> datetime | None:
+    if not val:
+        return None
+    try:
+        s = val.strip()
+        if s.endswith("Z"):
+            s = s[:-1] + "+00:00"
+        dt = datetime.fromisoformat(s)
+        if dt.tzinfo is None:
+            dt = dt.replace(tzinfo=timezone.utc)
+        return dt.astimezone(timezone.utc)
+    except ValueError:
+        return None
+
+
+def _is_newer_ts(candidate: str | None, existing: str | None) -> bool:
+    if not candidate:
+        return False
+    if not existing:
+        return True
+    dt_cand = _parse_iso_ts(candidate)
+    dt_exist = _parse_iso_ts(existing)
+    if dt_cand is not None and dt_exist is not None:
+        return dt_cand > dt_exist
+    return candidate > existing
+
+
+def _read_meta_map(conn: sqlite3.Connection, table_ref: str) -> dict[str, str]:
+    rows = conn.execute(f"SELECT key, value FROM {table_ref}").fetchall()
+    return {r[0]: r[1] for r in rows if r[0] is not None}
 
 
 def _ensure_schema(conn: sqlite3.Connection):
@@ -76,23 +109,35 @@ def merge(local_path: str, remote_path: str):
                 INSERT OR IGNORE INTO main.lectures
                     (sub_id, course_id, sub_title, date, transcript, summary,
                      processed_at, emailed_at, error_msg, error_count, error_stage,
-                     summary_model)
+                     summary_model, gemini_summary, gemini_summary_model,
+                     gemini_summary_at, transcribed_at, prompt_cache)
                 SELECT sub_id, course_id, sub_title, date, transcript, summary,
                        processed_at, emailed_at, error_msg, error_count, error_stage,
-                       summary_model
+                       summary_model, gemini_summary, gemini_summary_model,
+                       gemini_summary_at, transcribed_at, prompt_cache
                 FROM local.lectures
             """)
 
             # 3) Lectures: merge existing rows (progress forward only)
             #    - Progress fields: COALESCE(local, remote) — prefer non-null
+            #    - Gemini & DeepSeek summaries live in independent columns
             #    - Error fields: clear if processed, otherwise keep the most info
             conn.execute("""
                 UPDATE main.lectures SET
-                    transcript    = COALESCE(l.transcript,    main.lectures.transcript),
-                    summary       = COALESCE(l.summary,       main.lectures.summary),
-                    summary_model = COALESCE(l.summary_model, main.lectures.summary_model),
-                    processed_at  = COALESCE(l.processed_at,  main.lectures.processed_at),
-                    emailed_at    = COALESCE(l.emailed_at,    main.lectures.emailed_at),
+                    transcript           = COALESCE(l.transcript,           main.lectures.transcript),
+                    summary              = COALESCE(l.summary,              main.lectures.summary),
+                    summary_model        = COALESCE(l.summary_model,        main.lectures.summary_model),
+                    gemini_summary       = COALESCE(l.gemini_summary,       main.lectures.gemini_summary),
+                    gemini_summary_model = COALESCE(l.gemini_summary_model, main.lectures.gemini_summary_model),
+                    gemini_summary_at    = COALESCE(l.gemini_summary_at,    main.lectures.gemini_summary_at),
+                    transcribed_at       = COALESCE(l.transcribed_at,       main.lectures.transcribed_at),
+                    prompt_cache = CASE
+                        WHEN COALESCE(l.gemini_summary, main.lectures.gemini_summary) IS NOT NULL
+                        THEN NULL
+                        ELSE COALESCE(l.prompt_cache, main.lectures.prompt_cache)
+                    END,
+                    processed_at = COALESCE(l.processed_at, main.lectures.processed_at),
+                    emailed_at   = COALESCE(l.emailed_at,   main.lectures.emailed_at),
                     error_msg = CASE
                         WHEN COALESCE(l.processed_at, main.lectures.processed_at) IS NOT NULL
                         THEN NULL
@@ -123,6 +168,41 @@ def merge(local_path: str, remote_path: str):
                 SELECT sub_id, page_num, created_sec, pptimgurl, text, ocr_status, ocr_at, dhash
                 FROM local.ppt_pages
             """)
+
+            # 5) Meta: keep newest gemini_task_last_run heartbeat and newer
+            #    course_ids snapshot (unless COURSE_IDS env overrides below).
+            has_meta = conn.execute(
+                "SELECT 1 FROM local.sqlite_master "
+                "WHERE type='table' AND name='meta'"
+            ).fetchone()
+            if has_meta:
+                local_meta = _read_meta_map(conn, "local.meta")
+                main_meta = _read_meta_map(conn, "main.meta")
+
+                local_hb = local_meta.get("gemini_task_last_run")
+                main_hb = main_meta.get("gemini_task_last_run")
+                if _is_newer_ts(local_hb, main_hb):
+                    conn.execute(
+                        "INSERT OR REPLACE INTO main.meta (key, value) "
+                        "VALUES ('gemini_task_last_run', ?)",
+                        (local_hb,),
+                    )
+
+                if "COURSE_IDS" not in os.environ:
+                    local_synced = local_meta.get("course_ids_synced_at")
+                    main_synced = main_meta.get("course_ids_synced_at")
+                    if _is_newer_ts(local_synced, main_synced):
+                        if "course_ids" in local_meta:
+                            conn.execute(
+                                "INSERT OR REPLACE INTO main.meta (key, value) "
+                                "VALUES ('course_ids', ?)",
+                                (local_meta["course_ids"],),
+                            )
+                        conn.execute(
+                            "INSERT OR REPLACE INTO main.meta (key, value) "
+                            "VALUES ('course_ids_synced_at', ?)",
+                            (local_synced,),
+                        )
 
             # 6) all_courses (catalog): upsert local rows into remote.  We take
             #    the side with the newer ``last_seen_at`` so a stale local crawl

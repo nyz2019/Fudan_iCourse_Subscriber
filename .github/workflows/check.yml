@@ -6,9 +6,19 @@ on:
     # 设计这个奇怪的时间是为了避免整点时的github队列峰值，避免排队过久。
     - cron: "36 11 * * *"
   workflow_dispatch:
+    inputs:
+      skip_summarize:
+        description: "Skip built-in LLM summarization and email (transcribe + OCR + cache prompt only)"
+        required: false
+        default: false
+        type: boolean
 
 permissions:
   contents: write
+
+concurrency:
+  group: icourse-check
+  cancel-in-progress: false
 
 jobs:
   check:
@@ -18,12 +28,27 @@ jobs:
     steps:
       - uses: actions/checkout@v4
 
+      - name: Check Gemini 30h gate
+        id: gemini-gate
+        env:
+          STUID: ${{ secrets.STUID }}
+          UISPSW: ${{ secrets.UISPSW }}
+        run: |
+          if [ "${{ github.event_name }}" != "schedule" ]; then
+            echo "Manual/non-schedule trigger — bypassing 30h Gemini gate."
+            echo "should_run=true" >> "$GITHUB_OUTPUT"
+            exit 0
+          fi
+          python3 scripts/check_gemini_gate.py --hours 30
+
       - name: Set up Python
+        if: steps.gemini-gate.outputs.should_run == 'true'
         uses: actions/setup-python@v5
         with:
           python-version: "3.12"
 
       - name: Cache Python packages
+        if: steps.gemini-gate.outputs.should_run == 'true'
         id: cache-pip
         uses: actions/cache@v4
         with:
@@ -31,15 +56,17 @@ jobs:
           key: pip-${{ hashFiles('requirements.txt') }}
 
       - name: Install Python dependencies
-        if: steps.cache-pip.outputs.cache-hit != 'true'
+        if: steps.gemini-gate.outputs.should_run == 'true' && steps.cache-pip.outputs.cache-hit != 'true'
         run: pip install -r requirements.txt
 
       - name: Install ffmpeg
+        if: steps.gemini-gate.outputs.should_run == 'true'
         run: |
           sudo apt-get update
           sudo apt-get install -y ffmpeg
 
       - name: Cache ASR models
+        if: steps.gemini-gate.outputs.should_run == 'true'
         id: cache-models
         uses: actions/cache@v4
         with:
@@ -49,7 +76,7 @@ jobs:
           key: asr-models-sense-voice-2024-07-17
 
       - name: Download ASR models
-        if: steps.cache-models.outputs.cache-hit != 'true'
+        if: steps.gemini-gate.outputs.should_run == 'true' && steps.cache-models.outputs.cache-hit != 'true'
         run: |
           wget -q https://github.com/k2-fsa/sherpa-onnx/releases/download/asr-models/sherpa-onnx-sense-voice-zh-en-ja-ko-yue-2024-07-17.tar.bz2
           tar xf sherpa-onnx-sense-voice-zh-en-ja-ko-yue-2024-07-17.tar.bz2
@@ -57,12 +84,14 @@ jobs:
           wget -q https://github.com/k2-fsa/sherpa-onnx/releases/download/asr-models/silero_vad.onnx
 
       - name: Cache RapidOCR models
+        if: steps.gemini-gate.outputs.should_run == 'true'
         uses: actions/cache@v4
         with:
           path: ~/.cache/rapidocr
           key: rapidocr-onnx-default-v1
 
       - name: Fetch database from data branch
+        if: steps.gemini-gate.outputs.should_run == 'true'
         run: |
           mkdir -p data
           # Force-fetch (+refspec) so non-fast-forward updates from
@@ -99,7 +128,7 @@ jobs:
           fi
 
       - name: Decode database
-        if: hashFiles('data/sharded/icourse-index.enc', 'data/icourse.db.gz.enc', 'data/icourse.db.enc') != ''
+        if: steps.gemini-gate.outputs.should_run == 'true' && hashFiles('data/sharded/icourse-index.enc', 'data/icourse.db.gz.enc', 'data/icourse.db.enc') != ''
         env:
           STUID: ${{ secrets.STUID }}
           UISPSW: ${{ secrets.UISPSW }}
@@ -153,6 +182,7 @@ jobs:
           fi
 
       - name: Record database state
+        if: steps.gemini-gate.outputs.should_run == 'true'
         id: db-before
         run: |
           if [ -f data/icourse.db ]; then
@@ -162,6 +192,7 @@ jobs:
           fi
 
       - name: Run
+        if: steps.gemini-gate.outputs.should_run == 'true'
         timeout-minutes: 350
         env:
           StuId: ${{ secrets.STUID }}
@@ -169,6 +200,7 @@ jobs:
           UIS_TOTP_SECRET: ${{ secrets.UIS_TOTP_SECRET }}
           COURSE_IDS: ${{ secrets.COURSE_IDS }}
           CRAWL_TERM: ${{ secrets.CRAWL_TERM }}
+          SKIP_SUMMARIZE: ${{ inputs.skip_summarize && '1' || '' }}
           SMTP_EMAIL: ${{ secrets.SMTP_EMAIL }}
           SMTP_PASSWORD: ${{ secrets.SMTP_PASSWORD }}
           RECEIVER_EMAIL: ${{ secrets.RECEIVER_EMAIL }}
@@ -183,7 +215,7 @@ jobs:
           python -u main.py
 
       - name: Deploy database to data branch
-        if: always()
+        if: always() && steps.gemini-gate.outputs.should_run == 'true'
         env:
           STUID: ${{ secrets.STUID }}
           UISPSW: ${{ secrets.UISPSW }}
@@ -214,7 +246,7 @@ jobs:
 
           # Pull the latest remote shards (a concurrent run may have written
           # new data) and merge our local changes in before re-sharding.
-          git fetch origin data --depth=1 2>/dev/null || echo "No data branch yet."
+          git fetch --depth=1 origin "+refs/heads/data:refs/remotes/origin/data" 2>/dev/null || echo "No data branch yet."
           DEPLOY_DB=data/icourse.db
           if git rev-parse origin/data >/dev/null 2>&1 && \
              git cat-file -e origin/data:data/icourse-index.enc 2>/dev/null; then

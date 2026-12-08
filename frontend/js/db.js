@@ -37,14 +37,42 @@ async function _ensureSqlJs() {
   return _SQL;
 }
 
+function _ensureLecturesColumns(db) {
+  if (!db) return;
+  var existing = {};
+  try {
+    var info = db.exec("PRAGMA table_info(lectures)");
+    if (info.length && info[0].values) {
+      for (var i = 0; i < info[0].values.length; i++) {
+        existing[info[0].values[i][1]] = true;
+      }
+    }
+  } catch (e) { return; }
+  var cols = [
+    ["gemini_summary", "TEXT"],
+    ["gemini_summary_model", "TEXT"],
+    ["gemini_summary_at", "TEXT"],
+    ["transcribed_at", "TEXT"],
+    ["prompt_cache", "TEXT"],
+  ];
+  for (var j = 0; j < cols.length; j++) {
+    if (!existing[cols[j][0]]) {
+      try {
+        db.exec("ALTER TABLE lectures ADD COLUMN " + cols[j][0] + " " + cols[j][1]);
+      } catch (e) { /* ignore */ }
+    }
+  }
+}
+
 async function _initFromBytes(dbBytes) {
   // Legacy path — accepts a single monolithic sqlite file.
   // Kept so older deployments (pre-shard data branch) still load.
   const SQL = await _ensureSqlJs();
   _db = dbBytes ? new SQL.Database(dbBytes) : new SQL.Database();
   if (!dbBytes) _db.exec(_schemaSql());
-  // Ensure new tables exist when loading a cached DB from an older version
+  // Ensure new tables/columns exist when loading a cached DB from an older version
   _db.exec("CREATE TABLE IF NOT EXISTS meta (key TEXT PRIMARY KEY, value TEXT)");
+  _ensureLecturesColumns(_db);
 }
 
 async function _initEmpty() {
@@ -143,7 +171,11 @@ function _deriveState(row) {
   // failure.
   if (row.error_stage === "no_video") return "novideo";
   if (row.error_stage) return "failed";
-  if (row.summary && row.processed_at) return "ready";
+  var hasSummary = !!(
+    (row.gemini_summary && String(row.gemini_summary).trim()) ||
+    (row.summary && String(row.summary).trim())
+  );
+  if (hasSummary && row.processed_at) return "ready";
   // Processed, no summary, no error = a lecture the backend permanently
   // skipped (no audio stream / empty transcript) and marked done.
   // Distinct from "waiting" (enqueued, not yet run) so these don't show
@@ -166,7 +198,8 @@ function _queryAll(sql, params) {
 function _getCourses() {
   return _queryAll(`
     SELECT c.course_id AS course_id, c.title AS title, c.teacher AS teacher,
-           COUNT(CASE WHEN l.summary IS NOT NULL THEN 1 END) AS summary_count,
+           COUNT(CASE WHEN (l.gemini_summary IS NOT NULL AND trim(l.gemini_summary) != '')
+                        OR (l.summary IS NOT NULL AND trim(l.summary) != '') THEN 1 END) AS summary_count,
            COUNT(l.sub_id) AS total_count,
            MAX(l.processed_at) AS last_updated
     FROM courses c
@@ -196,8 +229,9 @@ function _lectureOrderKey(subTitle) {
 
 function _getLectures(courseId) {
   const rows = _queryAll(`
-    SELECT sub_id, sub_title, date, summary, processed_at,
-           error_stage, error_msg, summary_model, transcript
+    SELECT sub_id, sub_title, date, summary, gemini_summary,
+           processed_at, error_stage, error_msg,
+           summary_model, gemini_summary_model, gemini_summary_at, transcript
     FROM lectures WHERE course_id = ?
   `, [courseId]);
   // Chronological ascending (earliest first); 第N-M节 breaks intra-day ties so
@@ -260,18 +294,24 @@ function _searchSummaries(query, courseIds, page, pageSize, domains) {
   // Build WHERE parts per active domain
   var textParts = [];
   var textParams = [];
-  function addText(cond) { textParts.push(cond); textParams.push(q); }
-  if (matchSummary)    addText("l.summary    LIKE '%' || ? || '%'");
+  function addText(cond, paramCount) {
+    textParts.push(cond);
+    for (var i = 0; i < (paramCount || 1); i++) textParams.push(q);
+  }
+  if (matchSummary)    addText("(l.gemini_summary LIKE '%' || ? || '%' OR l.summary LIKE '%' || ? || '%')", 2);
   if (matchTranscript) addText("l.transcript LIKE '%' || ? || '%'");
   if (matchOcr)        addText("EXISTS(SELECT 1 FROM ppt_pages pp3 WHERE pp3.sub_id = l.sub_id AND pp3.ocr_status = 'done' AND pp3.text LIKE '%' || ? || '%')");
 
   if (!textParts.length) return { results: [], page: 1, hasMore: false };
 
-  // Build hit_field CASE for active domains
+  // Build hit_field CASE for active domains (prefer gemini_summary over legacy summary)
   var caseParts = [];
   var caseParams = [];
   function addCase(when, then) { caseParts.push("WHEN " + when + " THEN '" + then + "'"); caseParams.push(q); }
-  if (matchSummary)    addCase("l.summary    LIKE '%' || ? || '%'", "summary");
+  if (matchSummary) {
+    addCase("l.gemini_summary LIKE '%' || ? || '%'", "gemini_summary");
+    addCase("l.summary        LIKE '%' || ? || '%'", "summary");
+  }
   if (matchTranscript) addCase("l.transcript LIKE '%' || ? || '%'", "transcript");
   if (matchOcr)        addCase("EXISTS(SELECT 1 FROM ppt_pages pp2 WHERE pp2.sub_id = l.sub_id AND pp2.ocr_status = 'done' AND pp2.text LIKE '%' || ? || '%')", "ocr");
 
@@ -298,7 +338,7 @@ function _searchSummaries(query, courseIds, page, pageSize, domains) {
 
   // Fetch pageSize+1 rows to detect whether a next page exists
   var rows = _queryAll(`
-    SELECT l.sub_id, l.sub_title, l.summary, l.transcript,
+    SELECT l.sub_id, l.sub_title, l.summary, l.gemini_summary, l.transcript,
            ${pptSql} AS ppt_text,
            l.course_id, c.title AS course_title,
            ${caseSql} AS hit_field

@@ -185,16 +185,19 @@ def _safe_filename(title: str) -> str:
 
 
 def _query_course(db: Database, course_id: str,
-                  sub_ids: list[str] | None = None) -> tuple[str, str, list[dict]] | None:
+                  sub_ids: list[str] | None = None,
+                  summary_source: str = "auto") -> tuple[str, str, list[dict]] | None:
     """Return ``(course_title, teacher, lectures)`` for *course_id*.
 
-    Returns ``None`` if the course is missing or has no summaries.
+    Returns ``None`` if the course is missing or has no matching summaries.
 
     Args:
         sub_ids: When provided, restrict the result to lectures whose
                  ``sub_id`` is in the list.  String comparison — pass the
                  same form the database stores (the schema treats sub_id
                  as TEXT/INTEGER interchangeably).
+        summary_source: ``auto`` (prefer Gemini, fallback DeepSeek),
+                        ``gemini``, or ``deepseek``.
     """
     course = db.conn.execute(
         "SELECT * FROM courses WHERE course_id = ?", (course_id,)
@@ -207,13 +210,32 @@ def _query_course(db: Database, course_id: str,
     teacher = course["teacher"]
 
     rows = db.conn.execute(
-        """SELECT sub_id, sub_title, date, summary
+        """SELECT sub_id, sub_title, date, summary, gemini_summary
            FROM lectures
-           WHERE course_id = ? AND summary IS NOT NULL
+           WHERE course_id = ?
+             AND (
+                 (gemini_summary IS NOT NULL AND trim(gemini_summary) != '')
+                 OR (summary IS NOT NULL AND trim(summary) != '')
+             )
            ORDER BY CAST(sub_id AS INTEGER) ASC""",
         (course_id,),
     ).fetchall()
-    lectures = [dict(row) for row in rows]
+
+    lectures = []
+    for row in rows:
+        lec = dict(row)
+        gem = (lec.get("gemini_summary") or "").strip()
+        ds = (lec.get("summary") or "").strip()
+        if summary_source == "gemini":
+            chosen = gem
+        elif summary_source == "deepseek":
+            chosen = ds
+        else:
+            chosen = gem or ds
+        if not chosen:
+            continue
+        lec["summary"] = chosen
+        lectures.append(lec)
 
     if sub_ids:
         wanted = {str(s) for s in sub_ids}
@@ -223,7 +245,7 @@ def _query_course(db: Database, course_id: str,
         print(f"No summaries found for course {course_id} ({course_title}) – skipping.")
         return None
 
-    print(f"Found {len(lectures)} summarized lecture(s) for {course_title}.")
+    print(f"Found {len(lectures)} summarized lecture(s) for {course_title} (source={summary_source}).")
     return course_title, teacher, lectures
 
 
@@ -238,6 +260,12 @@ def main():
         help="Optional comma-separated sub_ids; when set, only those "
              "lectures are exported (used by the frontend's per-lecture "
              "selection in the export dialog)",
+    )
+    parser.add_argument(
+        "--summary-source",
+        choices=["auto", "gemini", "deepseek"],
+        default="auto",
+        help="Summary version to export: auto (prefer Gemini), gemini, or deepseek",
     )
     parser.add_argument(
         "--pdf",
@@ -287,7 +315,9 @@ def main():
         attachments: list[tuple[bytes, str]] = []
         titles: list[str] = []
         for cid in course_ids:
-            result = _query_course(db, cid, sub_ids=sub_ids)
+            result = _query_course(
+                db, cid, sub_ids=sub_ids, summary_source=args.summary_source
+            )
             if result is None:
                 continue
             course_title, teacher, lectures = result
@@ -315,7 +345,9 @@ def main():
         attachments: list[tuple[bytes, str]] = []
         titles: list[str] = []
         for cid in course_ids:
-            result = _query_course(db, cid, sub_ids=sub_ids)
+            result = _query_course(
+                db, cid, sub_ids=sub_ids, summary_source=args.summary_source
+            )
             if result is None:
                 continue
             course_title, teacher, lectures = result
@@ -341,7 +373,9 @@ def main():
         # Email mode: one CID-embedded HTML email per course
         sent = 0
         for cid in course_ids:
-            result = _query_course(db, cid, sub_ids=sub_ids)
+            result = _query_course(
+                db, cid, sub_ids=sub_ids, summary_source=args.summary_source
+            )
             if result is None:
                 continue
             course_title, teacher, lectures = result

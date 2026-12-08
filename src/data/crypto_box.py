@@ -21,13 +21,27 @@ import hashlib
 import os
 from typing import Callable
 
-from Crypto.Cipher import AES
-from Crypto.Hash import SHA256
-from Crypto.Protocol.KDF import PBKDF2
-from Crypto.Util.Padding import pad, unpad
+try:
+    from Crypto.Cipher import AES as _CryptoAES
+    from Crypto.Hash import SHA256 as _CryptoSHA256
+    from Crypto.Protocol.KDF import PBKDF2 as _CryptoPBKDF2
+    from Crypto.Util.Padding import pad as _crypto_pad, unpad as _crypto_unpad
+
+    _HAS_PYCRYPTODOME = True
+except ImportError:
+    _HAS_PYCRYPTODOME = False
+    from cryptography.hazmat.primitives import hashes as _cg_hashes
+    from cryptography.hazmat.primitives import padding as _cg_padding
+    from cryptography.hazmat.primitives.ciphers import (
+        Cipher as _CgCipher,
+        algorithms as _cg_algorithms,
+        modes as _cg_modes,
+    )
+    from cryptography.hazmat.primitives.kdf.pbkdf2 import PBKDF2HMAC as _CgPBKDF2HMAC
 
 MAGIC = b"Salted__"
 SALT_SIZE = 8
+BLOCK_SIZE = 16
 KEY_SIZE = 32
 IV_SIZE = 16
 KEY_IV_SIZE = KEY_SIZE + IV_SIZE  # 48
@@ -76,13 +90,22 @@ def derive_legacy_password(stuid: str, uispsw: str,
 
 def _derive_key_iv(password: str, salt: bytes,
                    iterations: int) -> tuple[bytes, bytes]:
-    keyiv = PBKDF2(
-        password.encode("utf-8"),
-        salt,
-        dkLen=KEY_IV_SIZE,
-        count=iterations,
-        hmac_hash_module=SHA256,
-    )
+    if _HAS_PYCRYPTODOME:
+        keyiv = _CryptoPBKDF2(
+            password.encode("utf-8"),
+            salt,
+            dkLen=KEY_IV_SIZE,
+            count=iterations,
+            hmac_hash_module=_CryptoSHA256,
+        )
+    else:
+        kdf = _CgPBKDF2HMAC(
+            algorithm=_cg_hashes.SHA256(),
+            length=KEY_IV_SIZE,
+            salt=salt,
+            iterations=iterations,
+        )
+        keyiv = kdf.derive(password.encode("utf-8"))
     return keyiv[:KEY_SIZE], keyiv[KEY_SIZE:]
 
 
@@ -103,23 +126,34 @@ def encrypt(plaintext: bytes, password: str,
     else:
         salt = os.urandom(SALT_SIZE)
     key, iv = _derive_key_iv(password, salt, iterations)
-    cipher = AES.new(key, AES.MODE_CBC, iv)
-    ct = cipher.encrypt(pad(plaintext, AES.block_size))
+    if _HAS_PYCRYPTODOME:
+        cipher = _CryptoAES.new(key, _CryptoAES.MODE_CBC, iv)
+        ct = cipher.encrypt(_crypto_pad(plaintext, BLOCK_SIZE))
+    else:
+        padder = _cg_padding.PKCS7(BLOCK_SIZE * 8).padder()
+        padded = padder.update(plaintext) + padder.finalize()
+        encryptor = _CgCipher(_cg_algorithms.AES(key), _cg_modes.CBC(iv)).encryptor()
+        ct = encryptor.update(padded) + encryptor.finalize()
     return MAGIC + salt + ct
 
 
 def decrypt(blob: bytes, password: str,
             iterations: int = NEW_ITERATIONS) -> bytes:
     """Decrypt an OpenSSL envelope. Raises ValueError on bad header / padding."""
-    if len(blob) < len(MAGIC) + SALT_SIZE + AES.block_size:
+    if len(blob) < len(MAGIC) + SALT_SIZE + BLOCK_SIZE:
         raise ValueError("blob too short to be a valid OpenSSL envelope")
     if blob[: len(MAGIC)] != MAGIC:
         raise ValueError("missing 'Salted__' header")
     salt = blob[len(MAGIC) : len(MAGIC) + SALT_SIZE]
     ct = blob[len(MAGIC) + SALT_SIZE :]
     key, iv = _derive_key_iv(password, salt, iterations)
-    cipher = AES.new(key, AES.MODE_CBC, iv)
-    return unpad(cipher.decrypt(ct), AES.block_size)
+    if _HAS_PYCRYPTODOME:
+        cipher = _CryptoAES.new(key, _CryptoAES.MODE_CBC, iv)
+        return _crypto_unpad(cipher.decrypt(ct), BLOCK_SIZE)
+    decryptor = _CgCipher(_cg_algorithms.AES(key), _cg_modes.CBC(iv)).decryptor()
+    padded = decryptor.update(ct) + decryptor.finalize()
+    unpadder = _cg_padding.PKCS7(BLOCK_SIZE * 8).unpadder()
+    return unpadder.update(padded) + unpadder.finalize()
 
 
 def decrypt_with_fallback(blob: bytes, *, stuid: str, uispsw: str,

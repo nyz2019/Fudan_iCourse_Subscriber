@@ -93,8 +93,9 @@ class LectureRunner:
         existing = self._db.get_lecture(sub_id)
         # ── Phase A — short-circuit if a summary already exists ─────────
         if self._has_summary(existing):
+            best_summary = existing.get("gemini_summary") or existing.get("summary") or ""
             self._reporter.lecture_skip_v2_done(
-                sub_title, len(existing["summary"])
+                sub_title, len(best_summary)
             )
             self._schedule_next(next_info)
             self._db.mark_processed(sub_id)
@@ -103,7 +104,7 @@ class LectureRunner:
             # this summary already went out so it isn't re-sent.
             if existing.get("emailed_at"):
                 return None
-            return existing["summary"]
+            return best_summary
 
         # ── Phase B — submit PPT pipeline (fetch + dedup, no OCR yet) ──
         # OCR is deferred (defer_ocr=True) so ASR in Phase D gets exclusive
@@ -153,8 +154,32 @@ class LectureRunner:
             self._db.clear_error(sub_id)
             return None
 
+        if config.SKIP_SUMMARIZE:
+            if existing and existing.get("prompt_cache") and not transcript_segments:
+                cached_len = len(existing["prompt_cache"])
+                self._reporter.info(
+                    f"    [SkipSummarize] Keeping existing prompt cache "
+                    f"({cached_len} chars) awaiting Gemini summary."
+                )
+            else:
+                kept_pages = self._db.get_done_ppt_pages(sub_id)
+                prompt_text, mode = bucketer.assemble(
+                    transcript, transcript_segments, kept_pages,
+                )
+                self._db.update_prompt_cache(sub_id, prompt_text)
+                self._reporter.info(
+                    f"    [SkipSummarize] Cached prompt "
+                    f"(mode={mode}, {len(prompt_text)} chars) awaiting Gemini summary."
+                )
+            self._db.clear_error(sub_id)
+            self._release_audio(sub_id)
+            elapsed = time.time() - t_start
+            self._reporter.lecture_done(course_title, sub_title, elapsed)
+            return None
+
         summary = self._summarize(
             sub_id, course_title, transcript, transcript_segments,
+            existing=existing,
         )
         if summary is None:
             self._release_audio(sub_id)
@@ -177,7 +202,7 @@ class LectureRunner:
     def _has_summary(existing: dict | None) -> bool:
         return bool(
             existing
-            and existing.get("summary")
+            and (existing.get("gemini_summary") or existing.get("summary"))
         )
 
     def prefetch_first(self, course_id: str, sub_id: str) -> None:
@@ -368,12 +393,21 @@ class LectureRunner:
             return None
 
     def _summarize(self, sub_id: str, course_title: str, transcript: str,
-                   transcript_segments: list[dict] | None) -> Optional[str]:
+                   transcript_segments: list[dict] | None,
+                   existing: dict | None = None) -> Optional[str]:
         try:
-            kept_pages = self._db.get_done_ppt_pages(sub_id)
-            prompt_text, mode = bucketer.assemble(
-                transcript, transcript_segments, kept_pages,
-            )
+            if (
+                transcript_segments is None
+                and existing
+                and existing.get("prompt_cache")
+            ):
+                prompt_text = existing["prompt_cache"]
+                mode = "cached"
+            else:
+                kept_pages = self._db.get_done_ppt_pages(sub_id)
+                prompt_text, mode = bucketer.assemble(
+                    transcript, transcript_segments, kept_pages,
+                )
             self._reporter.info(
                 f"    [Time] Generating summary at "
                 f"{time.strftime('%H:%M:%S')}"
