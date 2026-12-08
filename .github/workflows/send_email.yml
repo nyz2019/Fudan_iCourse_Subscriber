@@ -91,7 +91,7 @@ jobs:
             exit 0
           fi
 
-          git fetch origin data --depth=1 2>/dev/null || true
+          git fetch --depth=1 origin "+refs/heads/data:refs/remotes/origin/data" 2>/dev/null || true
           DEPLOY_DB=data/icourse.db
           if git rev-parse origin/data >/dev/null 2>&1 && \
              git cat-file -e origin/data:data/icourse-index.enc 2>/dev/null; then

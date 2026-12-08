@@ -246,7 +246,7 @@ jobs:
 
           # Pull the latest remote shards (a concurrent run may have written
           # new data) and merge our local changes in before re-sharding.
-          git fetch origin data --depth=1 2>/dev/null || echo "No data branch yet."
+          git fetch --depth=1 origin "+refs/heads/data:refs/remotes/origin/data" 2>/dev/null || echo "No data branch yet."
           DEPLOY_DB=data/icourse.db
           if git rev-parse origin/data >/dev/null 2>&1 && \
              git cat-file -e origin/data:data/icourse-index.enc 2>/dev/null; then
