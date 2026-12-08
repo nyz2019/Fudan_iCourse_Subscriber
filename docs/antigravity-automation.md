@@ -10,7 +10,7 @@
    - 触发 GitHub Actions 工作流 `iCourse Check`（`check.yml`）并传入 `skip_summarize=true`，在 GitHub Runner 上完成复旦 WebVPN 登录、课程拉取、ASR 语音转写、PPT 截图去重与 OCR 识别，同时将时间轴分桶后的输入暂存到 `lectures.prompt_cache`，不调用 DeepSeek 也不发邮件。
    - 使用 `scripts/gemini_sync.py pull` 拉取并解密 `origin/data` 分片数据库，导出所有尚未生成 Gemini 总结的课次输入。
    - 按 [`src/ai/prompts.py`](../src/ai/prompts.py) 中的 `SYSTEM_PROMPT` 要求，由 Hydrogen 模型生成高质量 Markdown 笔记，经 `validate-summaries` 校验后写回 `gemini_summary`。
-   - 调用 `scripts/gemini_sync.py push` 与最新 `origin/data` 增量合并、刷新 `meta('gemini_task_last_run')` 心跳并加密回推 `data` 分支（即使当天没有新课次也会更新心跳）。
+   - 调用 `scripts/gemini_sync.py push` 与最新 `origin/data` 增量合并、刷新 `meta('gemini_task_last_run')` 心跳并加密回推 `data` 分支（**仅当 `check.yml` 成功完成时**才刷新心跳；即使当天没有新课次也会更新心跳。若 `check.yml` 失败或被 GitHub 拦截，则**不得刷新心跳**，以确保 30 小时 DeepSeek 兜底机制保持生效）。
    - 若本次有已处理且未发送邮件的新课次（`unsent_count > 0`），自动触发 `.github/workflows/send_email.yml` 使用仓库 QQ SMTP Secrets 发送总结邮件。
 
 2. **GitHub Actions 定时兜底（[.github/workflows/check.yml](../.github/workflows/check.yml)，每天北京时间 19:36）**
@@ -34,11 +34,13 @@
 ```text
 请使用 icourse-gemini-summarize 技能完成今日复旦 iCourse 课程更新检查与 Gemini 课程总结同步。
 具体要求：
-1. 确保位于 nyz2019/Fudan_iCourse_Subscriber 仓库（分支 main），触发 iCourse Check workflow（skip_summarize=true）并等待其运行完成；若已有正在运行的 iCourse Check，等待其完成后再继续。
+1. 确保位于 nyz2019/Fudan_iCourse_Subscriber 仓库（分支 main），触发 iCourse Check workflow（skip_summarize=true）并等待其运行完成（若已有正在运行的 iCourse Check，等待其完成后再继续）。记录其最终 conclusion 是否为 success。
 2. 使用 python3 scripts/gemini_sync.py pull --work-dir /tmp/gemini_work 拉取并解密最新数据库，导出所有待总结课次（transcript 非空且 gemini_summary 为空）。
 3. 严格遵循 src/ai/prompts.py 中的 SYSTEM_PROMPT，为每节待总结课次生成详尽、格式规范的 Markdown 笔记（仅用 ###/####/#####，LaTeX 公式内严禁中文；若旧课次 PPT OCR 缺失或稀疏，参考提示中的 DeepSeek 总结核对术语与公式），写入 /tmp/gemini_work/summaries/<sub_id>.md。
 4. 运行 validate-summaries 校验全部输出，修复任何校验不通过的条目后，通过 import-dir（--model gemini/hydrogen）写回数据库。
-5. 运行 python3 scripts/gemini_sync.py push --db /tmp/gemini_work/icourse.db 更新 gemini_task_last_run 心跳并合并推送到 origin/data（即使今日无新课次也必须 push 刷新心跳）。
+5. 心跳与推送规则：
+   - 仅当第 1 步中的 iCourse Check 以 success 结束时，运行 python3 scripts/gemini_sync.py push --db /tmp/gemini_work/icourse.db 刷新 gemini_task_last_run 心跳并合并推送到 origin/data（此时即使今日无新课次也必须 push 刷新心跳）。
+   - 若 iCourse Check 失败或处于 action_required 等非 success 状态，严禁刷新心跳：若有已导入的新总结可加 --no-heartbeat 推送；若无待总结课次（pending_gemini == 0）则跳过 push，并在结果中醒目报告失败原因，以便 30 小时 DeepSeek 兜底机制保持生效。
 6. 若 push 输出显示 unsent_count > 0，触发 send_email.yml workflow 并等待其完成，确保新课次摘要邮件正常发出；旧历史课次不重复发信。
 ```
 

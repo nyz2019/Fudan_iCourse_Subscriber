@@ -79,6 +79,7 @@ jobs:
           STUID: ${{ secrets.STUID }}
           UISPSW: ${{ secrets.UISPSW }}
           GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          BEFORE_HASH: ${{ steps.db-before.outputs.hash }}
         run: |
           if [ ! -f data/icourse.db ]; then
             echo "No database file, skipping."
@@ -86,7 +87,7 @@ jobs:
           fi
 
           AFTER=$(md5sum data/icourse.db | cut -d' ' -f1)
-          if [ "$AFTER" = "${{ steps.db-before.outputs.hash }}" ]; then
+          if [ "$AFTER" = "$BEFORE_HASH" ]; then
             echo "Database unchanged, skipping commit."
             exit 0
           fi
@@ -125,5 +126,5 @@ jobs:
           git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
           git add data/
           git commit -q -m "chore: mark unsent summaries emailed"
-          git remote add origin "https://x-access-token:${GITHUB_TOKEN}@github.com/${{ github.repository }}.git"
+          git remote add origin "https://x-access-token:${GITHUB_TOKEN}@github.com/${GITHUB_REPOSITORY}.git"
           git push --force origin data
