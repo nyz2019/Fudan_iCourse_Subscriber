@@ -20,6 +20,14 @@ on:
         required: false
         type: string
         default: ""
+      summary_source:
+        description: "Summary version to export (auto prefers Gemini)"
+        type: choice
+        options:
+          - auto
+          - gemini
+          - deepseek
+        default: 'auto'
 
 permissions:
   contents: read
@@ -128,6 +136,7 @@ jobs:
           RECEIVER_EMAIL: ${{ secrets.RECEIVER_EMAIL }}
           EXPORT_COURSE_ID: ${{ inputs.course_id }}
           EXPORT_SUB_IDS: ${{ inputs.sub_ids }}
+          EXPORT_SUMMARY_SOURCE: ${{ inputs.summary_source || 'auto' }}
         run: |
           case "${{ inputs.export_type }}" in
             "HTML")
@@ -141,7 +150,7 @@ jobs:
               ;;
           esac
           if [ -n "$EXPORT_SUB_IDS" ]; then
-            python scripts/export_course.py --course-id "$EXPORT_COURSE_ID" --sub-ids "$EXPORT_SUB_IDS" $EXPORT_FLAG
+            python scripts/export_course.py --course-id "$EXPORT_COURSE_ID" --sub-ids "$EXPORT_SUB_IDS" --summary-source "$EXPORT_SUMMARY_SOURCE" $EXPORT_FLAG
           else
-            python scripts/export_course.py --course-id "$EXPORT_COURSE_ID" $EXPORT_FLAG
+            python scripts/export_course.py --course-id "$EXPORT_COURSE_ID" --summary-source "$EXPORT_SUMMARY_SOURCE" $EXPORT_FLAG
           fi

@@ -3,7 +3,7 @@
 import os
 import sqlite3
 import threading
-from datetime import datetime
+from datetime import datetime, timezone
 
 from src.runtime import config
 from src.data.schema import (
@@ -11,6 +11,14 @@ from src.data.schema import (
     PPT_PAGES_MIGRATION_COLUMNS,
     SCHEMA_SQL,
 )
+
+
+def _utc_now() -> str:
+    return (
+        datetime.now(timezone.utc)
+        .isoformat(timespec="seconds")
+        .replace("+00:00", "Z")
+    )
 
 
 class Database:
@@ -215,10 +223,25 @@ class Database:
         return [dict(row) for row in rows]
 
     def update_transcript(self, sub_id: str, transcript: str):
+        now = _utc_now()
         with self._lock, self.conn:
             self.conn.execute(
-                "UPDATE lectures SET transcript = ? WHERE sub_id = ?",
-                (transcript, sub_id),
+                """UPDATE lectures
+                   SET transcript = ?,
+                       transcribed_at = COALESCE(transcribed_at, ?)
+                   WHERE sub_id = ?""",
+                (transcript, now, sub_id),
+            )
+
+    def update_prompt_cache(self, sub_id: str, prompt_text: str | None):
+        now = _utc_now()
+        with self._lock, self.conn:
+            self.conn.execute(
+                """UPDATE lectures
+                   SET prompt_cache = ?,
+                       transcribed_at = COALESCE(transcribed_at, ?)
+                   WHERE sub_id = ?""",
+                (prompt_text, now, sub_id),
             )
 
     def mark_processed(self, sub_id: str):
@@ -392,6 +415,44 @@ class Database:
                 (summary, model, sub_id),
             )
 
+    def update_gemini_summary(
+        self,
+        sub_id: str,
+        summary: str,
+        model: str,
+        generated_at: str | None = None,
+    ):
+        """Save Gemini summary without overwriting legacy/DeepSeek summary or emailed_at."""
+        ts = generated_at or _utc_now()
+        with self._lock, self.conn:
+            self.conn.execute(
+                """UPDATE lectures
+                   SET gemini_summary = ?,
+                       gemini_summary_model = ?,
+                       gemini_summary_at = ?,
+                       prompt_cache = NULL,
+                       processed_at = COALESCE(processed_at, ?),
+                       error_stage = NULL,
+                       error_msg = NULL,
+                       error_count = 0
+                   WHERE sub_id = ?""",
+                (summary, model, ts, ts, sub_id),
+            )
+
+    def get_pending_gemini_lectures(self) -> list[dict]:
+        """Return lectures that have a non-empty transcript but no Gemini summary yet."""
+        with self._lock:
+            rows = self.conn.execute(
+                """SELECT l.*, c.title AS course_title, c.teacher
+                   FROM lectures l
+                   JOIN courses c ON l.course_id = c.course_id
+                   WHERE l.transcript IS NOT NULL
+                     AND trim(l.transcript) != ''
+                     AND (l.gemini_summary IS NULL OR trim(l.gemini_summary) = '')
+                   ORDER BY l.course_id, l.sub_title, CAST(l.sub_id AS INTEGER)""",
+            ).fetchall()
+        return [dict(row) for row in rows]
+
     def get_lecture(self, sub_id: str) -> dict | None:
         """Get a single lecture row by sub_id."""
         with self._lock:
@@ -409,7 +470,10 @@ class Database:
                    JOIN courses c ON l.course_id = c.course_id
                    WHERE l.processed_at IS NOT NULL
                      AND l.emailed_at IS NULL
-                     AND l.summary IS NOT NULL""",
+                     AND (
+                         (l.gemini_summary IS NOT NULL AND trim(l.gemini_summary) != '')
+                         OR (l.summary IS NOT NULL AND trim(l.summary) != '')
+                     )""",
             ).fetchall()
         return [dict(row) for row in rows]
 

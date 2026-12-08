@@ -287,7 +287,7 @@ async function _triggerDeleteWorkflow(owner, repo, ref, token, courseIds, subIds
 }
 
 async function _triggerExportWorkflow(
-  owner, repo, ref, token, courseId, exportType, subIds
+  owner, repo, ref, token, courseId, exportType, subIds, summarySource
 ) {
   // Fires the existing .github/workflows/export.yml workflow_dispatch.
   // The workflow runs scripts/export_course.py (WeasyPrint) and emails
@@ -302,6 +302,7 @@ async function _triggerExportWorkflow(
       course_id: String(courseId),
       export_type: exportType || "PDF",
       sub_ids: subIds || "",
+      summary_source: summarySource || "auto",
     },
   };
   const res = await fetch(url, {

@@ -207,12 +207,15 @@ def _send_email(emailer: Emailer | None, db: Database, reporter: Reporter,
         seen_sub_ids = {item["sub_id"] for item in email_items}
         for row in unsent:
             if row["sub_id"] not in seen_sub_ids:
+                best_summary = row.get("gemini_summary") or row.get("summary")
+                if not best_summary:
+                    continue
                 email_items.append({
                     "sub_id": row["sub_id"],
                     "course_title": row["course_title"],
                     "sub_title": row["sub_title"],
                     "date": row["date"],
-                    "summary": row["summary"],
+                    "summary": best_summary,
                 })
         reporter.email_recovered_unsent(len(unsent))
 
@@ -308,10 +311,16 @@ def run():
     if corrected:
         print(f"  [Date] Synced {corrected} lecture date(s) from sub_title", flush=True)
     transcriber = Transcriber()
-    summarizer = Summarizer() if config.COURSE_IDS else None
-    emailer = Emailer() if (
-        config.SMTP_EMAIL and config.SMTP_PASSWORD
-    ) else None
+    summarizer = (
+        Summarizer()
+        if (config.COURSE_IDS and not config.SKIP_SUMMARIZE)
+        else None
+    )
+    emailer = (
+        Emailer()
+        if (config.SMTP_EMAIL and config.SMTP_PASSWORD and not config.SKIP_SUMMARIZE)
+        else None
+    )
 
     vpn = login_with_retry()
     client = ICourseClient(vpn)

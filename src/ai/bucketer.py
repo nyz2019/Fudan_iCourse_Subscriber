@@ -92,7 +92,7 @@ def assemble_flat(transcript: str, ppt_pages: list[dict]) -> str:
             ts = _format_timestamp(int(p.get("created_sec", 0)))
             page_num = p.get("page_num", "")
             tag = f"[页 {page_num} @ {ts}]" if page_num else f"[@ {ts}]"
-            text = (p.get("text") or "").strip()
+            text = clean_ppt_text(p.get("text") or "").strip()
             if text:
                 parts.append(f"{tag}\n{text}")
         parts.append("")

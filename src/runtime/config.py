@@ -173,6 +173,12 @@ USE_OFFICIAL_TRANSCRIPT = (
     in ("1", "true", "yes")
 )
 
+# 是否跳过内置 LLM 总结与邮件推送（由云端 Gemini 自动任务接管时启用，只做转录 + OCR + 缓存输入）。
+SKIP_SUMMARIZE = (
+    os.environ.get("SKIP_SUMMARIZE", "").strip().lower()
+    in ("1", "true", "yes")
+)
+
 # 监控的课程 ID 列表
 COURSE_IDS = [
     c.strip()

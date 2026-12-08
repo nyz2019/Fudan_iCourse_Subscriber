@@ -21,9 +21,6 @@ import io
 import re
 from typing import Iterable
 
-import imagehash
-from PIL import Image
-
 from src.ai.ppt_dedup_config import (
     DHASH_THRESHOLD,
     DHASH_MAX_SURVIVORS,
@@ -54,6 +51,9 @@ _GARBAGE_INTS: list[int] = [int(h, 16) for h in GARBAGE_CATALOG]
 
 def compute_dhash(image_bytes: bytes) -> str | None:
     """Perceptual hash for an image. Returns 16-hex string or None on error."""
+    import imagehash
+    from PIL import Image
+
     try:
         with Image.open(io.BytesIO(image_bytes)) as img:
             return str(imagehash.dhash(img))
